@@ -36,16 +36,19 @@ struct CloudError: LocalizedError { let message: String; var errorDescription: S
         UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first(where: \.isKeyWindow) ?? ASPresentationAnchor()
     }
     func login(_ key: String) {
+        guard session == nil else { return }
         let state = UUID().uuidString
         var u = URLComponents(string:"https://my.pcloud.com/oauth2/authorize")!
         u.queryItems = [URLQueryItem(name:"client_id", value:key), .init(name:"response_type", value:"token"), .init(name:"redirect_uri", value:"mangacloud-reader://oauth"), .init(name:"state", value:state)]
         session = ASWebAuthenticationSession(url:u.url!, callbackURLScheme:"mangacloud-reader") { [weak self] url, err in
             Task { @MainActor in
                 guard let self else { return }
-                guard let url, let fragment = URLComponents(url:url,resolvingAgainstBaseURL:false)?.percentEncodedFragment, let q = URLComponents(string:"https://local.invalid/?" + fragment)?.queryItems else { self.error = err?.localizedDescription ?? "認証結果を取得できません"; return }
-                func val(_ k: String) -> String? { q.first { $0.name == k }?.value }
-                guard val("state") == state, let token = val("access_token"), let host = val("hostname"), ["api.pcloud.com","eapi.pcloud.com"].contains(host), let uid = val("uid") else { self.error = "認証結果が不正です"; return }
-                let c = Credential(token:token,host:host,uid:uid)
+                defer { self.session = nil }
+                do {
+                    if err != nil { throw CloudError(message:"認証が中断されました。もう一度ログインしてください。") }
+                    guard let url else { throw CloudError(message:"認証結果URLがありません") }
+                    let c = try await self.validateCallback(url, expectedState: state)
+                    let uid = c.uid
                 let base: [String: Any] = [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"MangaCloud",kSecAttrAccount as String:"pcloud"]
                 SecItemDelete(base as CFDictionary)
                 var add = base; add[kSecValueData as String] = try? JSONEncoder().encode(c); add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
@@ -53,11 +56,57 @@ struct CloudError: LocalizedError { let message: String; var errorDescription: S
                 self.credential = c
                 self.root = (UserDefaults.standard.object(forKey:"root.\(uid)") as? NSNumber)?.int64Value
                 self.rootName = UserDefaults.standard.string(forKey:"name.\(uid)") ?? ""
+                } catch {
+                    self.error = (error as? CloudError)?.message ?? "認証確認中に通信または解析エラーが発生しました"
+                }
             }
         }
         session?.presentationContextProvider = self
         session?.prefersEphemeralWebBrowserSession = true
-        if session?.start() != true { error = "ログイン画面を開けません" }
+        if session?.start() != true { session = nil; error = "ログイン画面を開けません" }
+    }
+    private func validateCallback(_ url: URL, expectedState: String) async throws -> Credential {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme?.lowercased() == "mangacloud-reader", parts.host?.lowercased() == "oauth" else {
+            throw CloudError(message:"認証の戻り先が一致しません")
+        }
+        var values: [String: String] = [:]
+        var items = parts.queryItems ?? []
+        if let fragment = parts.percentEncodedFragment, !fragment.isEmpty {
+            var parser = URLComponents()
+            parser.percentEncodedQuery = fragment
+            items += parser.queryItems ?? []
+        }
+        for item in items {
+            guard let value = item.value else { continue }
+            if let previous = values[item.name], previous != value {
+                throw CloudError(message:"認証応答に重複した項目があります")
+            }
+            values[item.name] = value
+        }
+        guard values["state"] == expectedState else {
+            throw CloudError(message: values["state"] == nil ? "認証応答に state がありません（安全のため中止）" : "認証応答の state が一致しません（安全のため中止）")
+        }
+        if values["error"] != nil { throw CloudError(message:"pCloud がアクセスを許可しませんでした") }
+        guard let token = values["access_token"], !token.isEmpty else {
+            throw CloudError(message:"認証応答に access_token がありません。Allow implicit grant を確認してください")
+        }
+        if let type = values["token_type"], type.lowercased() != "bearer" { throw CloudError(message:"未対応の認証トークン形式です") }
+        let locationHost = ["1":"api.pcloud.com", "2":"eapi.pcloud.com"][values["locationid"] ?? ""]
+        let host = values["hostname"]?.lowercased() ?? locationHost ?? ""
+        guard ["api.pcloud.com", "eapi.pcloud.com"].contains(host), locationHost == nil || locationHost == host else {
+            throw CloudError(message:"pCloud のサーバー情報が不正または不足しています")
+        }
+        struct UserReply: Decodable { let result: Int; let userid: Int64? }
+        var request = URLRequest(url: URL(string:"https://\(host)/userinfo")!)
+        request.setValue("Bearer \(token)", forHTTPHeaderField:"Authorization")
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { throw CloudError(message:"pCloud のユーザー確認通信に失敗しました") }
+        let reply = try JSONDecoder().decode(UserReply.self, from: data)
+        guard reply.result == 0, let id = reply.userid, id > 0 else { throw CloudError(message:"pCloud のユーザー確認に失敗しました（APIコード \(reply.result)）") }
+        if let uid = values["uid"], Int64(uid) != id { throw CloudError(message:"認証ユーザーIDが一致しません") }
+        return Credential(token: token, host: host, uid: String(id))
     }
     func select(_ id: Int64, _ name: String) { guard let c = credential else { return }; root = id; rootName = name; UserDefaults.standard.set(id,forKey:"root.\(c.uid)"); UserDefaults.standard.set(name,forKey:"name.\(c.uid)") }
     func logout() { SecItemDelete([kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"MangaCloud",kSecAttrAccount as String:"pcloud"] as CFDictionary); credential = nil; root = nil; cache.removeAllObjects() }
@@ -101,7 +150,7 @@ struct Home: View {
         NavigationStack {
             Group {
                 if cloud.credential == nil {
-                    VStack(spacing:20) { Image(systemName:"books.vertical.fill").font(.system(size:64)); Text("MangaCloud").font(.largeTitle.bold()); TextField("pCloud App key",text:$key).textFieldStyle(.roundedBorder).autocorrectionDisabled().textInputAutocapitalization(.never); Button("pCloudにログイン") { cloud.login(key.trimmingCharacters(in:.whitespacesAndNewlines)) }.buttonStyle(.borderedProminent).disabled(key.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty); Text("初回のみ pCloud の My Apps で App key を作成します。").font(.footnote).foregroundStyle(.secondary) }.padding(30)
+                    VStack(spacing:20) { Image(systemName:"books.vertical.fill").font(.system(size:64)); Text("Manga Cloud").font(.largeTitle.bold()); TextField("pCloud App key",text:$key).textFieldStyle(.roundedBorder).autocorrectionDisabled().textInputAutocapitalization(.never); Button("pCloudにログイン") { cloud.login(key.trimmingCharacters(in:.whitespacesAndNewlines)) }.buttonStyle(.borderedProminent).disabled(key.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty); Text("初回のみ pCloud の My Apps で App key を作成します。").font(.footnote).foregroundStyle(.secondary) }.padding(30)
                 } else if let root = cloud.root, !choosing {
                     Shelf(folder:root,title:"本棚",volumes:false).id(root).toolbar { ToolbarItem(placement:.topBarTrailing) { Menu { Button("漫画フォルダを変更") { choosing = true }; Button("ログアウト",role:.destructive) { cloud.logout() } } label:{ Image(systemName:"gearshape") } } }
                 } else { FolderPicker(id:0,name:"pCloud") { id,name in cloud.select(id,name); choosing = false } }
