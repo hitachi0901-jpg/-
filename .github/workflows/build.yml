@@ -1,11 +1,17 @@
 name: Build iPhone IPA
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['Sources/**', 'project.yml', '.github/workflows/build.yml', 'publish_source.py']
 permissions:
-  contents: read
+  contents: write
+concurrency:
+  group: manga-cloud-release
+  cancel-in-progress: false
 jobs:
   build:
-     runs-on: macos-15-intel
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - run: brew install xcodegen
@@ -19,3 +25,7 @@ jobs:
         with:
           name: MangaCloud-IPA
           path: MangaCloud.ipa
+      - name: Publish SideStore update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 publish_source.py
