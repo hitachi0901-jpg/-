@@ -152,7 +152,7 @@ struct Home: View {
                 if cloud.credential == nil {
                     VStack(spacing:20) { Image(systemName:"books.vertical.fill").font(.system(size:64)); Text("Manga Cloud").font(.largeTitle.bold()); TextField("pCloud App key",text:$key).textFieldStyle(.roundedBorder).autocorrectionDisabled().textInputAutocapitalization(.never); Button("pCloudにログイン") { cloud.login(key.trimmingCharacters(in:.whitespacesAndNewlines)) }.buttonStyle(.borderedProminent).disabled(key.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty); Text("初回のみ pCloud の My Apps で App key を作成します。").font(.footnote).foregroundStyle(.secondary) }.padding(30)
                 } else if let root = cloud.root, !choosing {
-                    Shelf(folder:root,title:"本棚",volumes:false).id(root).toolbar { ToolbarItem(placement:.topBarTrailing) { Menu { Button("漫画フォルダを変更") { choosing = true }; Button("ログアウト",role:.destructive) { cloud.logout() } } label:{ Image(systemName:"gearshape") } } }
+                    Shelf(folder:root,title:"本棚").id(root).toolbar { ToolbarItem(placement:.topBarTrailing) { Menu { Button("漫画フォルダを変更") { choosing = true }; Button("ログアウト",role:.destructive) { cloud.logout() } } label:{ Image(systemName:"gearshape") } } }
                 } else { FolderPicker(id:0,name:"pCloud") { id,name in cloud.select(id,name); choosing = false } }
             }
         }.alert("エラー",isPresented:Binding(get:{ !cloud.error.isEmpty },set:{ if !$0 { cloud.error = "" } })) { Button("OK") { cloud.error = "" } } message:{ Text(cloud.error) }
@@ -166,19 +166,62 @@ struct FolderPicker: View {
 }
 struct Shelf: View {
     @EnvironmentObject var cloud: Cloud
-    let folder: Int64; let title: String; let volumes: Bool
-    @State private var entries:[Entry] = []; @State private var loading = true; @State private var failure = ""; @State private var search = ""
+    let folder: Int64; let title: String
+    var selected: Entry? = nil
+    var siblings: [Entry] = []
+    @State private var entries:[Entry] = []; @State private var pictures:[Entry] = []; @State private var loading = true; @State private var failure = ""; @State private var search = ""
     var visible:[Entry] { entries.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) } }
     var body: some View {
-        ScrollView { if loading { ProgressView().padding() }; if !failure.isEmpty { Text(failure); Button("再試行") { Task { await load() } } }; if !loading && entries.isEmpty && failure.isEmpty { ContentUnavailableView("フォルダがありません",systemImage:"folder") }; LazyVGrid(columns:[GridItem(.adaptive(minimum:105),spacing:15)],spacing:20) { ForEach(visible) { e in NavigationLink { if volumes { VolumeLoader(volumes:entries,initial:e) } else { Shelf(folder:e.folderid!,title:e.name,volumes:true) } } label:{ Cover(entry:e,volume:volumes) }.buttonStyle(.plain) } }.padding() }.navigationTitle(title).searchable(text:$search,prompt:"検索").task { await load() }.refreshable { await load() }
+        Group {
+            if !loading && failure.isEmpty && entries.isEmpty && !pictures.isEmpty, let selected {
+                VolumeLoader(volumes:siblings,initial:selected)
+            } else {
+                ScrollView {
+                    if loading { ProgressView().padding() }
+                    if !failure.isEmpty { Text(failure); Button("再試行") { Task { await load() } } }
+                    if !loading && entries.isEmpty && pictures.isEmpty && failure.isEmpty { ContentUnavailableView("フォルダ・画像がありません",systemImage:"folder") }
+                    if !pictures.isEmpty, let selected {
+                        NavigationLink("このフォルダの画像を読む (\(pictures.count)枚)") { VolumeLoader(volumes:siblings,initial:selected) }.padding()
+                    }
+                    LazyVGrid(columns:[GridItem(.adaptive(minimum:105),spacing:15)],spacing:20) {
+                        ForEach(visible) { e in
+                            NavigationLink { Shelf(folder:e.folderid!,title:e.name,selected:e,siblings:entries) } label:{ Cover(entry:e) }.buttonStyle(.plain)
+                        }
+                    }.padding()
+                }.navigationTitle(title).searchable(text:$search,prompt:"検索").refreshable { await load() }
+            }
+        }.task(id:folder) { await load() }
     }
-    func load() async { loading = true; failure = ""; defer { loading = false }; do { entries = try await cloud.list(folder).filter { $0.isfolder && $0.folderid != nil } } catch { failure = error.localizedDescription } }
+    func load() async {
+        loading = true; failure = ""; defer { loading = false }
+        do { let items = try await cloud.list(folder); entries = items.filter { $0.isfolder && $0.folderid != nil }; pictures = items.filter { $0.image && $0.fileid != nil } }
+        catch { failure = error.localizedDescription }
+    }
 }
 struct Cover: View {
     @EnvironmentObject var cloud: Cloud
-    let entry: Entry; let volume: Bool
+    let entry: Entry
     @State private var image: UIImage?
-    var body: some View { VStack(alignment:.leading,spacing:5) { GeometryReader { g in ZStack { RoundedRectangle(cornerRadius:5).fill(.gray.opacity(0.2)); if let image { Image(uiImage:image).resizable().scaledToFit() } else { Image(systemName:"book.closed").font(.title).foregroundStyle(.secondary) } }.frame(width:g.size.width,height:g.size.height).clipped() }.aspectRatio(2/3,contentMode:.fit); Text(entry.name).font(.subheadline).lineLimit(2); if volume, let id = entry.folderid, cloud.progress(id) > 0 { Text("\(cloud.progress(id)+1)ページ目").font(.caption2).foregroundStyle(.secondary) } }.task(id:entry.id) { do { guard let id = entry.folderid else { return }; var list = try await cloud.list(id); if !volume, let first = list.first(where:{$0.isfolder}),let fid = first.folderid { list = try await cloud.list(fid) }; if let fid = list.first(where:{$0.image})?.fileid { image = try await cloud.picture(fid,thumb:true) } } catch {} } }
+    var body: some View {
+        VStack(alignment:.leading,spacing:5) {
+            GeometryReader { g in ZStack { RoundedRectangle(cornerRadius:5).fill(.gray.opacity(0.2)); if let image { Image(uiImage:image).resizable().scaledToFit() } else { Image(systemName:"book.closed").font(.title).foregroundStyle(.secondary) } }.frame(width:g.size.width,height:g.size.height).clipped() }.aspectRatio(2/3,contentMode:.fit)
+            Text(entry.name).font(.subheadline).lineLimit(2)
+            if let id = entry.folderid, cloud.progress(id) > 0 { Text("\(cloud.progress(id)+1)ページ目").font(.caption2).foregroundStyle(.secondary) }
+        }.task(id:entry.id) {
+            do {
+                guard let id = entry.folderid else { return }
+                // Bounded depth-first cover lookup; navigation itself has no fixed depth.
+                var pending = [id]; var visited = Set<Int64>()
+                while let fid = pending.popLast(), visited.count < 12 {
+                    try Task.checkCancellation()
+                    guard visited.insert(fid).inserted else { continue }
+                    let items = try await cloud.list(fid)
+                    if let file = items.first(where: { $0.image && $0.fileid != nil })?.fileid { image = try await cloud.picture(file,thumb:true); return }
+                    pending.append(contentsOf: items.filter { $0.isfolder }.compactMap { $0.folderid }.reversed())
+                }
+            } catch {}
+        }
+    }
 }
 struct VolumeLoader: View {
     @EnvironmentObject var cloud: Cloud
