@@ -152,7 +152,7 @@ struct Home: View {
                 if cloud.credential == nil {
                     VStack(spacing:20) { Image(systemName:"books.vertical.fill").font(.system(size:64)); Text("Manga Cloud").font(.largeTitle.bold()); TextField("pCloud App key",text:$key).textFieldStyle(.roundedBorder).autocorrectionDisabled().textInputAutocapitalization(.never); Button("pCloudにログイン") { cloud.login(key.trimmingCharacters(in:.whitespacesAndNewlines)) }.buttonStyle(.borderedProminent).disabled(key.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty); Text("初回のみ pCloud の My Apps で App key を作成します。").font(.footnote).foregroundStyle(.secondary) }.padding(30)
                 } else if let root = cloud.root, !choosing {
-                    Shelf(folder:root,title:"本棚").id(root).toolbar { ToolbarItem(placement:.topBarTrailing) { Menu { Button("漫画フォルダを変更") { choosing = true }; Button("ログアウト",role:.destructive) { cloud.logout() } } label:{ Image(systemName:"gearshape") } } }
+                    Shelf(folder:root,title:"本棚",listOnly:true).id(root).toolbar { ToolbarItem(placement:.topBarTrailing) { Menu { Button("漫画フォルダを変更") { choosing = true }; Button("ログアウト",role:.destructive) { cloud.logout() } } label:{ Image(systemName:"gearshape") } } }
                 } else { FolderPicker(id:0,name:"pCloud") { id,name in cloud.select(id,name); choosing = false } }
             }
         }.alert("エラー",isPresented:Binding(get:{ !cloud.error.isEmpty },set:{ if !$0 { cloud.error = "" } })) { Button("OK") { cloud.error = "" } } message:{ Text(cloud.error) }
@@ -167,6 +167,7 @@ struct FolderPicker: View {
 struct Shelf: View {
     @EnvironmentObject var cloud: Cloud
     let folder: Int64; let title: String
+    var listOnly = false
     var selected: Entry? = nil
     var siblings: [Entry] = []
     @State private var entries:[Entry] = []; @State private var pictures:[Entry] = []; @State private var loading = true; @State private var failure = ""; @State private var search = ""
@@ -183,11 +184,27 @@ struct Shelf: View {
                     if !pictures.isEmpty, let selected {
                         NavigationLink("このフォルダの画像を読む (\(pictures.count)枚)") { VolumeLoader(volumes:siblings,initial:selected) }.padding()
                     }
-                    LazyVGrid(columns:[GridItem(.adaptive(minimum:105),spacing:15)],spacing:20) {
-                        ForEach(visible) { e in
-                            NavigationLink { Shelf(folder:e.folderid!,title:e.name,selected:e,siblings:entries) } label:{ Cover(entry:e) }.buttonStyle(.plain)
-                        }
-                    }.padding()
+                    if listOnly {
+                        LazyVStack(spacing:0) {
+                            ForEach(visible) { e in
+                                NavigationLink { Shelf(folder:e.folderid!,title:e.name,selected:e,siblings:entries) } label: {
+                                    HStack(spacing:14) {
+                                        Image(systemName:"folder.fill").foregroundStyle(Color.accentColor)
+                                        Text(e.name).foregroundStyle(.primary)
+                                        Spacer()
+                                        Image(systemName:"chevron.right").font(.caption).foregroundStyle(.secondary)
+                                    }.padding(.vertical,14).contentShape(Rectangle())
+                                }.buttonStyle(.plain)
+                                Divider()
+                            }
+                        }.padding(.horizontal)
+                    } else {
+                        LazyVGrid(columns:[GridItem(.adaptive(minimum:105),spacing:15)],spacing:20) {
+                            ForEach(visible) { e in
+                                NavigationLink { Shelf(folder:e.folderid!,title:e.name,selected:e,siblings:entries) } label:{ Cover(entry:e) }.buttonStyle(.plain)
+                            }
+                        }.padding()
+                    }
                 }.navigationTitle(title).searchable(text:$search,prompt:"検索").refreshable { await load() }
             }
         }.task(id:folder) { await load() }
@@ -238,15 +255,53 @@ struct Reader: View {
     @AppStorage("spread") var spread = false
     @State private var page = 0; @State private var ready = false; @State private var controls = false; @State private var zoom:CGFloat = 1; @State private var baseZoom:CGFloat = 1; @State private var offset:CGSize = .zero; @State private var baseOffset:CGSize = .zero; @State private var showNext = false
     @Environment(\.dismiss) var dismiss
+    @State private var imageSizes: [String: CGSize] = [:]
     var body: some View {
         GeometryReader { g in
             let dual = spread && g.size.width > g.size.height && page > 0 && page+1 < pages.count
             ZStack {
                 Color.black.ignoresSafeArea()
-                HStack(spacing:0) { if dual && rtl { PageImage(entry:pages[page+1]) }; PageImage(entry:pages[page]); if dual && !rtl { PageImage(entry:pages[page+1]) } }.scaleEffect(zoom).offset(offset).frame(width:g.size.width,height:g.size.height).clipped()
-                    .gesture(MagnificationGesture().onChanged { zoom = min(5,max(1,baseZoom*$0)) }.onEnded { _ in baseZoom = zoom; if zoom == 1 { resetZoom() } })
-                    .simultaneousGesture(DragGesture(minimumDistance:25).onChanged { v in if zoom > 1 { offset = CGSize(width:baseOffset.width+v.translation.width,height:baseOffset.height+v.translation.height) } }.onEnded { v in if zoom > 1 { baseOffset = offset; return }; guard abs(v.translation.width) > abs(v.translation.height),abs(v.translation.width)>40 else { return }; move((v.translation.width > 0) == rtl ? 1 : -1,dual:dual, landscape:spread && g.size.width > g.size.height) })
-                    .simultaneousGesture(SpatialTapGesture(count:2).exclusively(before: SpatialTapGesture()).onEnded { result in switch result { case .first: if zoom > 1 { resetZoom() } else { zoom = 2.5; baseZoom = zoom }; case .second(let v): if zoom > 1 { controls.toggle() } else if v.location.x < g.size.width*0.25 { move(rtl ? 1 : -1,dual:dual, landscape:spread && g.size.width > g.size.height) } else if v.location.x > g.size.width*0.75 { move(rtl ? -1 : 1,dual:dual, landscape:spread && g.size.width > g.size.height) } else { controls.toggle() } } })
+                let displayed = dual ? (rtl ? [pages[page+1],pages[page]] : [pages[page],pages[page+1]]) : [pages[page]]
+                let bounds = imageBounds(displayed, in:g.size)
+                HStack(spacing:0) {
+                    ForEach(displayed) { entry in PageImage(entry:entry).frame(width:g.size.width / CGFloat(displayed.count),height:g.size.height) }
+                }.frame(width:g.size.width,height:g.size.height)
+                    .scaleEffect(zoom)
+                    .offset(limited(offset,zoom:zoom,viewport:g.size,bounds:bounds))
+                    .frame(width:g.size.width,height:g.size.height).clipped().contentShape(Rectangle())
+                    .onPreferenceChange(PageSizeKey.self) { imageSizes = $0 }
+                    .gesture(MagnificationGesture().onChanged { value in
+                        zoom = min(5,max(1,baseZoom*value))
+                        offset = limited(offset,zoom:zoom,viewport:g.size,bounds:bounds)
+                    }.onEnded { _ in
+                        baseZoom = zoom
+                        if zoom == 1 { resetZoom() } else { offset = limited(offset,zoom:zoom,viewport:g.size,bounds:bounds); baseOffset = offset }
+                    })
+                    .simultaneousGesture(DragGesture(minimumDistance:10).onChanged { v in
+                        if zoom > 1 { let start = limited(baseOffset,zoom:zoom,viewport:g.size,bounds:bounds); offset = limited(CGSize(width:start.width+v.translation.width,height:start.height+v.translation.height),zoom:zoom,viewport:g.size,bounds:bounds) }
+                    }.onEnded { v in
+                        if zoom > 1 { baseOffset = limited(offset,zoom:zoom,viewport:g.size,bounds:bounds); offset = baseOffset; return }
+                        guard abs(v.translation.width) > abs(v.translation.height),abs(v.translation.width)>40 else { return }
+                        move((v.translation.width > 0) == rtl ? 1 : -1,dual:dual,landscape:spread && g.size.width > g.size.height)
+                    })
+                    .simultaneousGesture(SpatialTapGesture(count:2).exclusively(before: SpatialTapGesture()).onEnded { result in
+                        switch result {
+                        case .first(let tap):
+                            if zoom > 1 { resetZoom() } else {
+                                zoom = 1.6; baseZoom = zoom
+                                offset = limited(CGSize(width:(g.size.width/2-tap.location.x)*(zoom-1),height:(g.size.height/2-tap.location.y)*(zoom-1)),zoom:zoom,viewport:g.size,bounds:bounds)
+                                baseOffset = offset
+                            }
+                        case .second(let v):
+                            if zoom > 1 { controls.toggle() }
+                            else if v.location.x < g.size.width*0.25 { move(rtl ? 1 : -1,dual:dual,landscape:spread && g.size.width > g.size.height) }
+                            else if v.location.x > g.size.width*0.75 { move(rtl ? -1 : 1,dual:dual,landscape:spread && g.size.width > g.size.height) }
+                            else { controls.toggle() }
+                        }
+                    })
+                    .onChange(of:g.size) { _,_ in resetZoom() }
+                    .onChange(of:spread) { _,_ in resetZoom() }
+                    .onChange(of:rtl) { _,_ in resetZoom() }
                 if controls { VStack { HStack { Button { dismiss() } label:{ Image(systemName:"chevron.left") }; Spacer(); Text(volume.name).lineLimit(1); Spacer(); Menu { Toggle("右開き",isOn:$rtl); Toggle("横画面で見開き",isOn:$spread) } label:{ Image(systemName:"gearshape") } }.padding().background(.ultraThinMaterial); Spacer(); VStack { Text("\(page+1) / \(pages.count)"); if pages.count > 1 { Slider(value:Binding(get:{Double(page)},set:{page=Int($0);resetZoom()}),in:0...Double(pages.count-1),step:1) }; if hasNext { Button("次の巻へ") { showNext=true } } }.padding().background(.ultraThinMaterial) } }
             }.contentShape(Rectangle())
         }.toolbar(.hidden,for:.navigationBar).statusBarHidden(!controls).persistentSystemOverlays(controls ? .visible : .hidden)
@@ -255,12 +310,39 @@ struct Reader: View {
         .task(id:page) { let start=page+1; if start<pages.count { for i in start..<min(pages.count,start+4) { if Task.isCancelled { break }; if let id=pages[i].fileid { _ = try? await cloud.picture(id) } } } }
         .alert("次の巻へ進みますか？",isPresented:$showNext) { Button("次の巻") { next() }; Button("キャンセル",role:.cancel) {} }
     }
+    // Bounds of the actual aspect-fitted images, relative to viewport center.
+    func imageBounds(_ displayed:[Entry],in viewport:CGSize) -> CGRect {
+        let cell = viewport.width / CGFloat(displayed.count)
+        var result = CGRect.null
+        for (index,entry) in displayed.enumerated() {
+            let original = imageSizes[entry.id] ?? CGSize(width:cell,height:viewport.height)
+            guard original.width > 0, original.height > 0 else { continue }
+            let fit = min(cell/original.width,viewport.height/original.height)
+            let w = original.width*fit, h = original.height*fit
+            let x = (CGFloat(index)+0.5)*cell - viewport.width/2
+            result = result.union(CGRect(x:x-w/2,y:-h/2,width:w,height:h))
+        }
+        return result.isNull ? CGRect(x:-viewport.width/2,y:-viewport.height/2,width:viewport.width,height:viewport.height) : result
+    }
+    func limited(_ proposed:CGSize,zoom:CGFloat,viewport:CGSize,bounds:CGRect) -> CGSize {
+        guard zoom > 1 else { return .zero }
+        func axis(_ value:CGFloat,_ lo:CGFloat,_ hi:CGFloat,_ length:CGFloat) -> CGFloat {
+            let lower = length/2-hi*zoom, upper = -length/2-lo*zoom
+            // If the image is smaller than the viewport on this axis, center it.
+            return lower <= upper ? min(upper,max(lower,value)) : -(lo+hi)*zoom/2
+        }
+        return CGSize(width:axis(proposed.width,bounds.minX,bounds.maxX,viewport.width),height:axis(proposed.height,bounds.minY,bounds.maxY,viewport.height))
+    }
     func resetZoom() { zoom=1; baseZoom=1; offset = .zero; baseOffset = .zero }
     func move(_ direction:Int,dual:Bool,landscape:Bool) { let step = direction < 0 && landscape && page > 1 ? 2 : (dual ? 2 : 1); let target = page + direction*step; if target >= pages.count { if hasNext { showNext=true }; return }; page=max(0,target); resetZoom() }
+}
+struct PageSizeKey: PreferenceKey {
+    static var defaultValue: [String: CGSize] = [:]
+    static func reduce(value: inout [String: CGSize], nextValue: () -> [String: CGSize]) { value.merge(nextValue(),uniquingKeysWith:{ _,new in new }) }
 }
 struct PageImage: View {
     @EnvironmentObject var cloud: Cloud
     let entry:Entry
     @State private var image:UIImage?; @State private var failure=""; @State private var attempt=0
-    var body: some View { GeometryReader { g in ZStack { Color.black; if let image { Image(uiImage:image).resizable().scaledToFit() } else if !failure.isEmpty { VStack { Text(failure).font(.caption); Button("再読み込み") { attempt += 1 } } } else { ProgressView() } }.frame(width:g.size.width,height:g.size.height) }.task(id:"\(entry.id)-\(attempt)") { image=nil; failure=""; do { let im=try await cloud.picture(entry.fileid!); try Task.checkCancellation(); image=im } catch is CancellationError {} catch { failure=error.localizedDescription } } }
+    var body: some View { GeometryReader { g in ZStack { Color.black; if let image { Image(uiImage:image).resizable().scaledToFit().preference(key:PageSizeKey.self,value:[entry.id:image.size]) } else if !failure.isEmpty { VStack { Text(failure).font(.caption); Button("再読み込み") { attempt += 1 } } } else { ProgressView() } }.frame(width:g.size.width,height:g.size.height) }.task(id:"\(entry.id)-\(attempt)") { image=nil; failure=""; do { let im=try await cloud.picture(entry.fileid!); try Task.checkCancellation(); image=im } catch is CancellationError {} catch { failure=error.localizedDescription } } }
 }
