@@ -13,6 +13,13 @@ struct Entry: Codable, Identifiable, Hashable {
     var id: String { isfolder ? "d\(folderid ?? -1)" : "f\(fileid ?? -1)" }
     var image: Bool { !isfolder && ["jpg", "jpeg", "png", "webp"].contains((name as NSString).pathExtension.lowercased()) }
 }
+// Keep only identifiers and names, rather than saving an entire folder tree.
+struct ReadingSession: Codable, Identifiable {
+    let root: Int64
+    let volume: Entry
+    let siblings: [Entry]
+    var id: String { "\(root):\(volume.id)" }
+}
 struct Reply: Decodable { let result: Int; let error: String?; let metadata: Entry?; let hosts: [String]?; let path: String? }
 struct Credential: Codable { let token: String; let host: String; let uid: String }
 struct CloudError: LocalizedError { let message: String; var errorDescription: String? { message } }
@@ -134,6 +141,27 @@ struct CloudError: LocalizedError { let message: String; var errorDescription: S
         guard let im else { throw CloudError(message:"画像形式に対応していません") }
         try Task.checkCancellation(); cache.setObject(im,forKey:key,cost:Int(im.size.width * im.scale * im.size.height * im.scale * 4)); return im
     }
+    private var readingKey: String? {
+        guard let c = credential, let root else { return nil }
+        return "reading.session.\(c.uid).\(root)"
+    }
+    func rememberReading(_ volume: Entry, siblings: [Entry]) {
+        guard let key = readingKey, let root else { return }
+        func compact(_ e: Entry) -> Entry {
+            Entry(name:e.name,isfolder:e.isfolder,folderid:e.folderid,fileid:e.fileid,contents:nil)
+        }
+        let session = ReadingSession(root:root,volume:compact(volume),siblings:siblings.map(compact))
+        if let data = try? JSONEncoder().encode(session) { UserDefaults.standard.set(data,forKey:key) }
+    }
+    func rememberedReading() -> ReadingSession? {
+        guard let key = readingKey, let data = UserDefaults.standard.data(forKey:key),
+              let saved = try? JSONDecoder().decode(ReadingSession.self,from:data),
+              saved.root == root, saved.volume.folderid != nil else { return nil }
+        return saved
+    }
+    func finishReading() {
+        if let key = readingKey { UserDefaults.standard.removeObject(forKey:key) }
+    }
     func progress(_ id: Int64) -> Int { UserDefaults.standard.integer(forKey:"page.\(credential?.uid ?? "").\(id)") }
     func save(_ id: Int64,_ page: Int) { UserDefaults.standard.set(page,forKey:"page.\(credential?.uid ?? "").\(id)") }
 }
@@ -146,16 +174,33 @@ struct Home: View {
     @EnvironmentObject var cloud: Cloud
     @AppStorage("appKey") var key = ""
     @State private var choosing = false
+    @State private var resume: ReadingSession?
+    @State private var didCheckResume = false
     var body: some View {
         NavigationStack {
             Group {
                 if cloud.credential == nil {
                     VStack(spacing:20) { Image(systemName:"books.vertical.fill").font(.system(size:64)); Text("Manga Cloud").font(.largeTitle.bold()); TextField("pCloud App key",text:$key).textFieldStyle(.roundedBorder).autocorrectionDisabled().textInputAutocapitalization(.never); Button("pCloudにログイン") { cloud.login(key.trimmingCharacters(in:.whitespacesAndNewlines)) }.buttonStyle(.borderedProminent).disabled(key.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty); Text("初回のみ pCloud の My Apps で App key を作成します。").font(.footnote).foregroundStyle(.secondary) }.padding(30)
                 } else if let root = cloud.root, !choosing {
-                    Shelf(folder:root,title:"本棚",listOnly:true).id(root).toolbar { ToolbarItem(placement:.topBarTrailing) { Menu { Button("漫画フォルダを変更") { choosing = true }; Button("ログアウト",role:.destructive) { cloud.logout() } } label:{ Image(systemName:"gearshape") } } }
+                    Shelf(folder:root,title:"本棚",listOnly:true).id(root).toolbar { ToolbarItem(placement:.topBarTrailing) { Menu { Button("漫画フォルダを変更") { cloud.finishReading(); choosing = true }; Button("ログアウト",role:.destructive) { cloud.finishReading(); cloud.logout() } } label:{ Image(systemName:"gearshape") } } }
                 } else { FolderPicker(id:0,name:"pCloud") { id,name in cloud.select(id,name); choosing = false } }
             }
-        }.alert("エラー",isPresented:Binding(get:{ !cloud.error.isEmpty },set:{ if !$0 { cloud.error = "" } })) { Button("OK") { cloud.error = "" } } message:{ Text(cloud.error) }
+        }
+        .task {
+            guard !didCheckResume else { return }
+            didCheckResume = true
+            resume = cloud.rememberedReading()
+        }
+        .fullScreenCover(item:$resume) { saved in
+            NavigationStack {
+                VolumeLoader(volumes:saved.siblings,initial:saved.volume,onClose:{
+                    cloud.finishReading()
+                    resume = nil
+                })
+                .environmentObject(cloud)
+            }.interactiveDismissDisabled()
+        }
+        .alert("エラー",isPresented:Binding(get:{ !cloud.error.isEmpty },set:{ if !$0 { cloud.error = "" } })) { Button("OK") { cloud.error = "" } } message:{ Text(cloud.error) }
     }
 }
 struct FolderPicker: View {
@@ -243,106 +288,455 @@ struct Cover: View {
 struct VolumeLoader: View {
     @EnvironmentObject var cloud: Cloud
     let volumes:[Entry]; let initial:Entry
-    @State private var current:Entry?; @State private var pages:[Entry] = []; @State private var failure = ""; @State private var loading = true
+    var onClose: (() -> Void)? = nil
+    @State private var current:Entry?
+    @State private var pages:[Entry] = []
+    @State private var failure = ""
+    @State private var loading = true
+    @State private var loadedID: String?
     var active:Entry { current ?? initial }
-    var body: some View { Group { if loading { ProgressView("読み込み中") } else if !failure.isEmpty { VStack { Text(failure); Button("再試行") { Task { await load() } } } } else if pages.isEmpty { ContentUnavailableView("画像がありません",systemImage:"photo") } else { Reader(volume:active,pages:pages,next: { if let i = volumes.firstIndex(of:active), i+1 < volumes.count { current = volumes[i+1] } }, hasNext: volumes.last != active).id(active.id) } }.task(id:active.id) { await load() } }
-    func load() async { loading = true; failure = ""; defer { loading = false }; do { pages = try await cloud.list(active.folderid!).filter { $0.image && $0.fileid != nil } } catch { failure = error.localizedDescription } }
+    var nextVolume: Entry? {
+        guard let i = volumes.firstIndex(where: { $0.id == active.id }), i+1 < volumes.count else { return nil }
+        return volumes[i+1]
+    }
+    var body: some View {
+        Group {
+            if loading || loadedID != active.id {
+                ProgressView("読み込み中")
+            } else if !failure.isEmpty {
+                VStack(spacing:16) { Text(failure); Button("再試行") { Task { await load() } } }
+            } else if pages.isEmpty {
+                ContentUnavailableView("画像がありません",systemImage:"photo")
+            } else {
+                Reader(volume:active,pages:pages,siblings:volumes,next:{
+                    if let item = nextVolume {
+                        cloud.rememberReading(item,siblings:volumes)
+                        current = item
+                    }
+                },hasNext:nextVolume != nil,onClose:onClose)
+                    .id(active.id)
+            }
+        }
+        .toolbar {
+            if let onClose, loading || loadedID != active.id || !failure.isEmpty || pages.isEmpty {
+                ToolbarItem(placement:.topBarLeading) { Button("本棚に戻る",action:onClose) }
+            }
+        }
+        .task(id:active.id) { await load() }
+    }
+    func load() async {
+        let entry = active
+        guard let id = entry.folderid else { return }
+        loading = true; failure = ""
+        do {
+            let result = try await cloud.list(id).filter { $0.image && $0.fileid != nil }
+            try Task.checkCancellation()
+            guard active.id == entry.id else { return }
+            pages = result
+        } catch is CancellationError { return }
+        catch {
+            guard !Task.isCancelled, active.id == entry.id else { return }
+            failure = error.localizedDescription
+        }
+        loadedID = entry.id; loading = false
+    }
 }
+
+// UIKit recognizers report the real pinch centroid and enforce single-finger pan.
+struct ReaderTouchSurface: UIViewRepresentable {
+    var onPan: (UIGestureRecognizer.State,CGPoint,CGPoint)->Void
+    var onPinch: (UIGestureRecognizer.State,CGFloat,CGPoint)->Void
+    var onTap: (CGPoint,Bool)->Void
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIView(context:Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isMultipleTouchEnabled = true
+        let c = context.coordinator
+        let pan = UIPanGestureRecognizer(target:c,action:#selector(Coordinator.pan(_:)))
+        pan.maximumNumberOfTouches = 1
+        let pinch = UIPinchGestureRecognizer(target:c,action:#selector(Coordinator.pinch(_:)))
+        let single = UITapGestureRecognizer(target:c,action:#selector(Coordinator.single(_:)))
+        let double = UITapGestureRecognizer(target:c,action:#selector(Coordinator.doubleTap(_:)))
+        double.numberOfTapsRequired = 2
+        single.require(toFail:double)
+        for recognizer in [pan,pinch,single,double] as [UIGestureRecognizer] {
+            recognizer.delegate = c
+            view.addGestureRecognizer(recognizer)
+        }
+        return view
+    }
+    func updateUIView(_ view:UIView,context:Context) { context.coordinator.parent = self }
+    final class Coordinator:NSObject,UIGestureRecognizerDelegate {
+        var parent: ReaderTouchSurface
+        init(_ parent:ReaderTouchSurface) { self.parent = parent }
+        @objc func pan(_ g:UIPanGestureRecognizer) { parent.onPan(g.state,g.translation(in:g.view),g.velocity(in:g.view)) }
+        @objc func pinch(_ g:UIPinchGestureRecognizer) { parent.onPinch(g.state,g.scale,g.location(in:g.view)) }
+        @objc func single(_ g:UITapGestureRecognizer) { parent.onTap(g.location(in:g.view),false) }
+        @objc func doubleTap(_ g:UITapGestureRecognizer) { parent.onTap(g.location(in:g.view),true) }
+        func gestureRecognizer(_ gestureRecognizer:UIGestureRecognizer,shouldRecognizeSimultaneouslyWith other:UIGestureRecognizer)->Bool {
+            (gestureRecognizer is UIPanGestureRecognizer && other is UIPinchGestureRecognizer) ||
+            (other is UIPanGestureRecognizer && gestureRecognizer is UIPinchGestureRecognizer)
+        }
+    }
+}
+
 struct Reader: View {
     @EnvironmentObject var cloud: Cloud
-    let volume:Entry; let pages:[Entry]; let next:()->Void; let hasNext:Bool
+    let volume:Entry; let pages:[Entry]; let siblings:[Entry]
+    let next:()->Void; let hasNext:Bool
+    var onClose:(()->Void)? = nil
     @AppStorage("rightToLeft") var rtl = true
     @AppStorage("spread") var spread = false
-    @State private var page = 0; @State private var ready = false; @State private var controls = false; @State private var zoom:CGFloat = 1; @State private var baseZoom:CGFloat = 1; @State private var offset:CGSize = .zero; @State private var baseOffset:CGSize = .zero; @State private var showNext = false
     @Environment(\.dismiss) var dismiss
-    @State private var imageSizes: [String: CGSize] = [:]
+    @State private var page = 0
+    @State private var ready = false
+    @State private var controls = false
+    @State private var zoom:CGFloat = 1
+    @State private var offset:CGSize = .zero
+    @State private var panStart:CGSize = .zero
+    @State private var pinchStart:CGPoint = .zero
+    @State private var pinchOffset:CGSize = .zero
+    @State private var pinchZoom:CGFloat = 1
+    @State private var pinching = false
+    @State private var panning = false
+    @State private var strip:CGFloat = 0
+    @State private var settling = false
+    @State private var transitionID = UUID()
+    @State private var pendingPage: Int?
+    @State private var showNext = false
+    @State private var imageSizes:[String:CGSize] = [:]
+    @State private var retry = 0
+
     var body: some View {
         GeometryReader { g in
-            let dual = spread && g.size.width > g.size.height && page > 0 && page+1 < pages.count
+            let viewport = g.size
+            let landscape = spread && viewport.width > viewport.height
+            let current = groupStart(page,landscape:landscape)
+            let bounds = imageBounds(displayed(current,landscape:landscape),in:viewport)
             ZStack {
                 Color.black.ignoresSafeArea()
-                let displayed = dual ? (rtl ? [pages[page+1],pages[page]] : [pages[page],pages[page+1]]) : [pages[page]]
-                let bounds = imageBounds(displayed, in:g.size)
-                HStack(spacing:0) {
-                    ForEach(displayed) { entry in PageImage(entry:entry).frame(width:g.size.width / CGFloat(displayed.count),height:g.size.height) }
-                }.frame(width:g.size.width,height:g.size.height)
-                    .scaleEffect(zoom)
-                    .offset(limited(offset,zoom:zoom,viewport:g.size,bounds:bounds))
-                    .frame(width:g.size.width,height:g.size.height).clipped().contentShape(Rectangle())
-                    .onPreferenceChange(PageSizeKey.self) { imageSizes = $0 }
-                    .gesture(MagnificationGesture().onChanged { value in
-                        zoom = min(5,max(1,baseZoom*value))
-                        offset = limited(offset,zoom:zoom,viewport:g.size,bounds:bounds)
-                    }.onEnded { _ in
-                        baseZoom = zoom
-                        if zoom == 1 { resetZoom() } else { offset = limited(offset,zoom:zoom,viewport:g.size,bounds:bounds); baseOffset = offset }
-                    })
-                    .simultaneousGesture(DragGesture(minimumDistance:10).onChanged { v in
-                        if zoom > 1 { let start = limited(baseOffset,zoom:zoom,viewport:g.size,bounds:bounds); offset = limited(CGSize(width:start.width+v.translation.width,height:start.height+v.translation.height),zoom:zoom,viewport:g.size,bounds:bounds) }
-                    }.onEnded { v in
-                        if zoom > 1 { baseOffset = limited(offset,zoom:zoom,viewport:g.size,bounds:bounds); offset = baseOffset; return }
-                        guard abs(v.translation.width) > abs(v.translation.height),abs(v.translation.width)>40 else { return }
-                        move((v.translation.width > 0) == rtl ? 1 : -1,dual:dual,landscape:spread && g.size.width > g.size.height)
-                    })
-                    .simultaneousGesture(SpatialTapGesture(count:2).exclusively(before: SpatialTapGesture()).onEnded { result in
-                        switch result {
-                        case .first(let tap):
-                            if zoom > 1 { resetZoom() } else {
-                                zoom = 1.6; baseZoom = zoom
-                                offset = limited(CGSize(width:(g.size.width/2-tap.location.x)*(zoom-1),height:(g.size.height/2-tap.location.y)*(zoom-1)),zoom:zoom,viewport:g.size,bounds:bounds)
-                                baseOffset = offset
+                if ready {
+                    ZStack {
+                        ForEach(neighbors(current,landscape:landscape),id:\.self) { index in
+                            let active = index == current
+                            let images = displayed(index,landscape:landscape)
+                            let slot:CGFloat = active ? 0 : (index > current ? forwardSign : -forwardSign)
+                            HStack(spacing:0) {
+                                ForEach(images) { entry in
+                                    PageImage(entry:entry,retry:retry)
+                                        .frame(width:viewport.width/CGFloat(images.count),height:viewport.height)
+                                }
                             }
-                        case .second(let v):
-                            if zoom > 1 { controls.toggle() }
-                            else if v.location.x < g.size.width*0.25 { move(rtl ? 1 : -1,dual:dual,landscape:spread && g.size.width > g.size.height) }
-                            else if v.location.x > g.size.width*0.75 { move(rtl ? -1 : 1,dual:dual,landscape:spread && g.size.width > g.size.height) }
+                            .frame(width:viewport.width,height:viewport.height)
+                            .scaleEffect(active ? zoom : 1)
+                            .offset(active ? limited(offset,zoom:zoom,viewport:viewport,bounds:bounds) : .zero)
+                            .frame(width:viewport.width,height:viewport.height)
+                            .clipped()
+                            .offset(x:slot*viewport.width + strip)
+                        }
+                    }
+                    .frame(width:viewport.width,height:viewport.height)
+                    .clipped()
+                    .onPreferenceChange(PageSizeKey.self) { imageSizes.merge($0,uniquingKeysWith:{ _,new in new }) }
+
+                    ReaderTouchSurface(
+                        onPan:{ state,translation,velocity in
+                            pan(state,translation:translation,velocity:velocity,viewport:viewport,bounds:bounds,current:current,landscape:landscape)
+                        },
+                        onPinch:{ state,scale,point in
+                            pinch(state,scale:scale,point:point,viewport:viewport,bounds:bounds)
+                        },
+                        onTap:{ point,double in
+                            guard !settling else { return }
+                            if double { doubleZoom(point,viewport:viewport,bounds:bounds,images:displayed(current,landscape:landscape)) }
                             else { controls.toggle() }
                         }
-                    })
-                    .onChange(of:g.size) { _,_ in resetZoom() }
-                    .onChange(of:spread) { _,_ in resetZoom() }
-                    .onChange(of:rtl) { _,_ in resetZoom() }
-                if controls { VStack { HStack { Button { dismiss() } label:{ Image(systemName:"chevron.left") }; Spacer(); Text(volume.name).lineLimit(1); Spacer(); Menu { Toggle("右開き",isOn:$rtl); Toggle("横画面で見開き",isOn:$spread) } label:{ Image(systemName:"gearshape") } }.padding().background(.ultraThinMaterial); Spacer(); VStack { Text("\(page+1) / \(pages.count)"); if pages.count > 1 { Slider(value:Binding(get:{Double(page)},set:{page=Int($0);resetZoom()}),in:0...Double(pages.count-1),step:1) }; if hasNext { Button("次の巻へ") { showNext=true } } }.padding().background(.ultraThinMaterial) } }
-            }.contentShape(Rectangle())
-        }.toolbar(.hidden,for:.navigationBar).statusBarHidden(!controls).persistentSystemOverlays(controls ? .visible : .hidden)
-        .onAppear { page = min(max(0,cloud.progress(volume.folderid!)),pages.count-1); ready = true }
-        .onChange(of:page) { _,n in if ready { cloud.save(volume.folderid!,n) } }
-        .task(id:page) { let start=page+1; if start<pages.count { for i in start..<min(pages.count,start+4) { if Task.isCancelled { break }; if let id=pages[i].fileid { _ = try? await cloud.picture(id) } } } }
-        .alert("次の巻へ進みますか？",isPresented:$showNext) { Button("次の巻") { next() }; Button("キャンセル",role:.cancel) {} }
+                    )
+                    .frame(width:viewport.width,height:viewport.height)
+                    .accessibilityLabel("漫画ページ")
+                    .accessibilityHint("左右にスワイプしてページを移動")
+                }
+                if viewport.width > viewport.height && !controls {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            readerClock.padding(.horizontal,9).padding(.vertical,5)
+                                .background(.black.opacity(0.65),in:Capsule())
+                        }.padding(8)
+                        Spacer()
+                    }.allowsHitTesting(false)
+                }
+                if controls {
+                    VStack {
+                        HStack {
+                            Button { closeReader() } label:{ Image(systemName:"chevron.left") }
+                            Spacer(); Text(volume.name).lineLimit(1); Spacer()
+                            if viewport.width > viewport.height { readerClock }
+                            Menu {
+                                Toggle("右開き",isOn:$rtl)
+                                Toggle("横画面で見開き",isOn:$spread)
+                                Button("画像を再読み込み") { retry += 1 }
+                            } label:{ Image(systemName:"gearshape") }
+                        }.padding().background(.ultraThinMaterial)
+                        Spacer()
+                        VStack {
+                            Text("\(page+1) / \(pages.count)")
+                            if pages.count > 1 {
+                                // Explicit numeric reversal, independent of device language.
+                                Slider(value:Binding(get:{
+                                    Double(rtl ? pages.count-1-page : page)
+                                },set:{ value in
+                                    let target = rtl ? pages.count-1-Int(value.rounded()) : Int(value.rounded())
+                                    cancelTransition()
+                                    setPage(target)
+                                }),in:0...Double(pages.count-1),step:1)
+                                .environment(\.layoutDirection,.leftToRight)
+                                .accessibilityLabel("ページ位置")
+                                .accessibilityValue("\(page+1) / \(pages.count)")
+                            }
+                            if hasNext { Button("次の巻へ") { showNext=true } }
+                        }.padding().background(.ultraThinMaterial)
+                    }
+                }
+            }
+            .onChange(of:viewport) { _,_ in cancelTransition() }
+            .onChange(of:spread) { _,_ in cancelTransition() }
+            .onChange(of:rtl) { _,_ in cancelTransition() }
+        }
+        .toolbar(.hidden,for:.navigationBar)
+        .statusBarHidden(false)
+        .persistentSystemOverlays(.visible)
+        .onAppear {
+            page = min(max(0,cloud.progress(volume.folderid!)),pages.count-1)
+            cloud.rememberReading(volume,siblings:siblings)
+            ready = true
+        }
+        .alert("次の巻へ進みますか？",isPresented:$showNext) {
+            Button("次の巻") { next() }
+            Button("キャンセル",role:.cancel) {}
+        }
     }
-    // Bounds of the actual aspect-fitted images, relative to viewport center.
-    func imageBounds(_ displayed:[Entry],in viewport:CGSize) -> CGRect {
-        let cell = viewport.width / CGFloat(displayed.count)
+
+    // iPhones can suppress the native status bar in landscape.
+    private var readerClock: some View {
+        TimelineView(.everyMinute) { context in
+            Text(context.date,style:.time).font(.caption.monospacedDigit())
+                .foregroundStyle(.white)
+        }
+    }
+
+    // Next page enters from the left in right-to-left manga.
+    private var forwardSign:CGFloat { rtl ? -1 : 1 }
+    private func groupStart(_ index:Int,landscape:Bool)->Int {
+        landscape && index > 0 ? 1 + ((index-1)/2)*2 : index
+    }
+    private func groupEnd(_ index:Int,landscape:Bool)->Int {
+        min(pages.count,index + (landscape && index > 0 ? 2 : 1))
+    }
+    private func neighbor(_ index:Int,direction:Int,landscape:Bool)->Int? {
+        let target = direction > 0 ? groupEnd(index,landscape:landscape) : groupStart(max(0,index-1),landscape:landscape)
+        return target >= 0 && target < pages.count && target != index ? target : nil
+    }
+    private func neighbors(_ index:Int,landscape:Bool)->[Int] {
+        [neighbor(index,direction:-1,landscape:landscape),Optional(index),neighbor(index,direction:1,landscape:landscape)].compactMap { $0 }
+    }
+    private func displayed(_ index:Int,landscape:Bool)->[Entry] {
+        let list = Array(pages[index..<groupEnd(index,landscape:landscape)])
+        return rtl ? Array(list.reversed()) : list
+    }
+    private func closeReader() {
+        cloud.finishReading()
+        if let onClose { onClose() } else { dismiss() }
+    }
+    private func setPage(_ index:Int) {
+        page = min(pages.count-1,max(0,index))
+        cloud.save(volume.folderid!,page)
+    }
+    private func resetZoom() {
+        zoom = 1; offset = .zero; panStart = .zero
+        pinching = false; panning = false
+    }
+    private func cancelTransition() {
+        transitionID = UUID(); settling = false; strip = 0
+        if let pendingPage { setPage(pendingPage) }
+        pendingPage = nil
+        resetZoom()
+    }
+    private func snapBack() {
+        withAnimation(.easeOut(duration:0.18)) { strip = 0 }
+    }
+    private func pan(_ state:UIGestureRecognizer.State,translation:CGPoint,velocity:CGPoint,viewport:CGSize,bounds:CGRect,current:Int,landscape:Bool) {
+        guard !settling, !pinching else { return }
+        switch state {
+        case .began:
+            panning = true
+            panStart = limited(offset,zoom:zoom,viewport:viewport,bounds:bounds)
+            strip = 0
+        case .changed,.ended:
+            guard panning else { return }
+            let proposed = CGSize(width:panStart.width+translation.x,height:panStart.height+translation.y)
+            let clamped = limited(proposed,zoom:zoom,viewport:viewport,bounds:bounds)
+            offset = clamped
+            // First pan the enlarged image. Only horizontal movement beyond its
+            // edge moves the page strip, so reading a zoomed page stays natural.
+            let overflow = proposed.width-clamped.width
+            let horizontal = abs(translation.x) > abs(translation.y)
+            let direction = overflow*forwardSign < 0 ? 1 : -1
+            let exists = neighbor(current,direction:direction,landscape:landscape) != nil
+            strip = horizontal ? min(viewport.width,max(-viewport.width,overflow*(exists ? 1 : 0.25))) : 0
+            if state == .ended {
+                panning = false
+                let threshold = max(36,min(90,viewport.width*0.18))
+                let fast = abs(overflow) > 18 && abs(velocity.x) > 550 && velocity.x*overflow > 0
+                if horizontal && (abs(overflow) > threshold || fast) {
+                    if let target = neighbor(current,direction:direction,landscape:landscape) {
+                        slide(to:target,direction:direction,width:viewport.width)
+                    } else {
+                        snapBack()
+                        if direction == 1 && hasNext { showNext = true }
+                    }
+                } else { snapBack() }
+            }
+        case .cancelled,.failed:
+            panning = false; snapBack()
+        default: break
+        }
+    }
+    private func slide(to target:Int,direction:Int,width:CGFloat) {
+        settling = true
+        let token = UUID()
+        transitionID = token
+        pendingPage = target
+        cloud.save(volume.folderid!,target)
+        withAnimation(.easeOut(duration:0.23),completionCriteria:.logicallyComplete) {
+            strip = -CGFloat(direction)*forwardSign*width
+        } completion: {
+            guard transitionID == token else { return }
+            var transaction = Transaction(animation:nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                setPage(target)
+                pendingPage = nil
+                strip = 0
+                resetZoom()
+                settling = false
+            }
+        }
+    }
+
+    private func pinch(_ state:UIGestureRecognizer.State,scale:CGFloat,point:CGPoint,viewport:CGSize,bounds:CGRect) {
+        guard !settling else { return }
+        let anchor = CGPoint(x:point.x-viewport.width/2,y:point.y-viewport.height/2)
+        switch state {
+        case .began:
+            panning = false; pinching = true; strip = 0
+            pinchStart = anchor
+            pinchOffset = limited(offset,zoom:zoom,viewport:viewport,bounds:bounds)
+            pinchZoom = zoom
+        case .changed:
+            guard pinching else { return }
+            let newZoom = min(5,max(1,pinchZoom*scale))
+            let ratio = newZoom/pinchZoom
+            let proposed = CGSize(
+                width:anchor.x-(pinchStart.x-pinchOffset.width)*ratio,
+                height:anchor.y-(pinchStart.y-pinchOffset.height)*ratio)
+            zoom = newZoom
+            offset = limited(proposed,zoom:zoom,viewport:viewport,bounds:bounds)
+        case .ended,.cancelled,.failed:
+            pinching = false; panning = false
+            if zoom <= 1.001 { resetZoom() }
+        default: break
+        }
+    }
+
+    private func doubleZoom(_ point:CGPoint,viewport:CGSize,bounds:CGRect,images:[Entry]) {
+        if zoom > 1.01 {
+            withAnimation(.easeOut(duration:0.2)) { resetZoom() }
+            return
+        }
+        let relativeX = point.x-viewport.width/2
+        let relativeY = point.y-viewport.height/2
+        var focusX = relativeX
+        var target:CGFloat = 2.2
+        if images.count == 2 {
+            let cell = viewport.width/2
+            let i = point.x < cell ? 0 : 1
+            let original = imageSizes[images[i].id] ?? CGSize(width:cell,height:viewport.height)
+            let fit = min(cell/max(1,original.width),viewport.height/max(1,original.height))
+            target = viewport.width/max(1,original.width*fit)
+            focusX = (CGFloat(i)+0.5)*cell-viewport.width/2
+        } else if let entry = images.first, let size = imageSizes[entry.id], size.width > size.height*1.15 {
+            // A wide single file is treated as a scanned two-page spread.
+            // Fit just the tapped half of the actual image to the screen width.
+            target = viewport.width/max(1,bounds.width/2)
+            focusX = bounds.midX + (relativeX < bounds.midX ? -1 : 1)*bounds.width/4
+        }
+        target = min(5,max(1.1,target))
+        withAnimation(.easeOut(duration:0.2)) {
+            zoom = target
+            offset = limited(CGSize(width:-focusX*target,height:-relativeY*target),zoom:zoom,viewport:viewport,bounds:bounds)
+        }
+    }
+
+    private func imageBounds(_ displayed:[Entry],in viewport:CGSize)->CGRect {
+        let cell = viewport.width/CGFloat(displayed.count)
         var result = CGRect.null
         for (index,entry) in displayed.enumerated() {
             let original = imageSizes[entry.id] ?? CGSize(width:cell,height:viewport.height)
             guard original.width > 0, original.height > 0 else { continue }
             let fit = min(cell/original.width,viewport.height/original.height)
             let w = original.width*fit, h = original.height*fit
-            let x = (CGFloat(index)+0.5)*cell - viewport.width/2
+            let x = (CGFloat(index)+0.5)*cell-viewport.width/2
             result = result.union(CGRect(x:x-w/2,y:-h/2,width:w,height:h))
         }
         return result.isNull ? CGRect(x:-viewport.width/2,y:-viewport.height/2,width:viewport.width,height:viewport.height) : result
     }
-    func limited(_ proposed:CGSize,zoom:CGFloat,viewport:CGSize,bounds:CGRect) -> CGSize {
+    private func limited(_ proposed:CGSize,zoom:CGFloat,viewport:CGSize,bounds:CGRect)->CGSize {
         guard zoom > 1 else { return .zero }
-        func axis(_ value:CGFloat,_ lo:CGFloat,_ hi:CGFloat,_ length:CGFloat) -> CGFloat {
+        func axis(_ value:CGFloat,_ lo:CGFloat,_ hi:CGFloat,_ length:CGFloat)->CGFloat {
             let lower = length/2-hi*zoom, upper = -length/2-lo*zoom
-            // If the image is smaller than the viewport on this axis, center it.
             return lower <= upper ? min(upper,max(lower,value)) : -(lo+hi)*zoom/2
         }
         return CGSize(width:axis(proposed.width,bounds.minX,bounds.maxX,viewport.width),height:axis(proposed.height,bounds.minY,bounds.maxY,viewport.height))
     }
-    func resetZoom() { zoom=1; baseZoom=1; offset = .zero; baseOffset = .zero }
-    func move(_ direction:Int,dual:Bool,landscape:Bool) { let step = direction < 0 && landscape && page > 1 ? 2 : (dual ? 2 : 1); let target = page + direction*step; if target >= pages.count { if hasNext { showNext=true }; return }; page=max(0,target); resetZoom() }
 }
+
 struct PageSizeKey: PreferenceKey {
-    static var defaultValue: [String: CGSize] = [:]
-    static func reduce(value: inout [String: CGSize], nextValue: () -> [String: CGSize]) { value.merge(nextValue(),uniquingKeysWith:{ _,new in new }) }
+    static var defaultValue:[String:CGSize] = [:]
+    static func reduce(value:inout [String:CGSize],nextValue:()->[String:CGSize]) { value.merge(nextValue(),uniquingKeysWith:{ _,new in new }) }
 }
 struct PageImage: View {
     @EnvironmentObject var cloud: Cloud
     let entry:Entry
-    @State private var image:UIImage?; @State private var failure=""; @State private var attempt=0
-    var body: some View { GeometryReader { g in ZStack { Color.black; if let image { Image(uiImage:image).resizable().scaledToFit().preference(key:PageSizeKey.self,value:[entry.id:image.size]) } else if !failure.isEmpty { VStack { Text(failure).font(.caption); Button("再読み込み") { attempt += 1 } } } else { ProgressView() } }.frame(width:g.size.width,height:g.size.height) }.task(id:"\(entry.id)-\(attempt)") { image=nil; failure=""; do { let im=try await cloud.picture(entry.fileid!); try Task.checkCancellation(); image=im } catch is CancellationError {} catch { failure=error.localizedDescription } } }
+    var retry = 0
+    @State private var image:UIImage?
+    @State private var failure = ""
+    var body: some View {
+        GeometryReader { g in
+            ZStack {
+                Color.black
+                if let image {
+                    Image(uiImage:image).resizable().scaledToFit()
+                        .preference(key:PageSizeKey.self,value:[entry.id:image.size])
+                } else if !failure.isEmpty {
+                    VStack(spacing:8) {
+                        Text(failure).font(.caption)
+                        Text("タップ → 設定 → 画像を再読み込み").font(.caption2).foregroundStyle(.secondary)
+                    }.padding()
+                } else { ProgressView() }
+            }.frame(width:g.size.width,height:g.size.height)
+        }
+        .task(id:"\(entry.id)-\(retry)") {
+            image = nil; failure = ""
+            do {
+                guard let id = entry.fileid else { return }
+                let im = try await cloud.picture(id)
+                try Task.checkCancellation()
+                image = im
+            } catch is CancellationError {} catch {
+                if !Task.isCancelled { failure = error.localizedDescription }
+            }
+        }
+    }
 }
