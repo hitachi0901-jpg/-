@@ -11,8 +11,8 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: "Manga Cloud"
-        CFBundleShortVersionString: "1.3"
-        CFBundleVersion: "4"
+        CFBundleShortVersionString: "1.4"
+        CFBundleVersion: "5"
         UILaunchScreen: {}
         CFBundleURLTypes:
           - CFBundleURLSchemes: [mangacloud-reader]
@@ -21,6 +21,6 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: jp.personal.mangacloud.reader
         SWIFT_VERSION: '5.0'
-        MARKETING_VERSION: '1.3'
-        CURRENT_PROJECT_VERSION: '4'
+        MARKETING_VERSION: '1.4'
+        CURRENT_PROJECT_VERSION: '5'
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

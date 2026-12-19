@@ -32,6 +32,20 @@ struct CloudError: LocalizedError { let message: String; var errorDescription: S
     @Published var revision = 0
     private var session: ASWebAuthenticationSession?
     private let cache = NSCache<NSString, UIImage>()
+    // No automatic disk cache for expiring signed file links. The reader keeps
+    // a bounded, per-volume cache of compressed image bytes instead.
+    private lazy var pageLinkSession: URLSession = makeReaderSession(request:8,resource:12)
+    private lazy var pageFileSession: URLSession = makeReaderSession(request:12,resource:22)
+    private func makeReaderSession(request:TimeInterval,resource:TimeInterval)->URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = request
+        config.timeoutIntervalForResource = resource
+        config.waitsForConnectivity = false
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpMaximumConnectionsPerHost = 4
+        return URLSession(configuration:config)
+    }
     override init() {
         super.init(); cache.totalCostLimit = 100 * 1024 * 1024
         let query: [String: Any] = [kSecClass as String:kSecClassGenericPassword, kSecAttrService as String:"MangaCloud", kSecAttrAccount as String:"pcloud", kSecReturnData as String:true]
@@ -117,11 +131,11 @@ struct CloudError: LocalizedError { let message: String; var errorDescription: S
     }
     func select(_ id: Int64, _ name: String) { guard let c = credential else { return }; root = id; rootName = name; UserDefaults.standard.set(id,forKey:"root.\(c.uid)"); UserDefaults.standard.set(name,forKey:"name.\(c.uid)") }
     func logout() { SecItemDelete([kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"MangaCloud",kSecAttrAccount as String:"pcloud"] as CFDictionary); credential = nil; root = nil; cache.removeAllObjects() }
-    private func api(_ method: String, _ args: [URLQueryItem]) async throws -> Reply {
+    private func api(_ method: String, _ args: [URLQueryItem], using network:URLSession = .shared) async throws -> Reply {
         guard let c = credential else { throw CloudError(message:"ログインしてください") }
         var u = URLComponents(string:"https://\(c.host)/\(method)")!; u.queryItems = args
         var r = URLRequest(url:u.url!); r.setValue("Bearer \(c.token)",forHTTPHeaderField:"Authorization"); r.cachePolicy = .reloadIgnoringLocalCacheData
-        let (data,response) = try await URLSession.shared.data(for:r)
+        let (data,response) = try await network.data(for:r)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw CloudError(message:"通信エラー") }
         let reply = try JSONDecoder().decode(Reply.self,from:data); guard reply.result == 0 else { throw CloudError(message:reply.error ?? "pCloud エラー \(reply.result)") }; return reply
     }
@@ -140,6 +154,27 @@ struct CloudError: LocalizedError { let message: String; var errorDescription: S
         if thumb, let source = CGImageSourceCreateWithData(data as CFData,nil), let cg = CGImageSourceCreateThumbnailAtIndex(source,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceThumbnailMaxPixelSize:360,kCGImageSourceCreateThumbnailWithTransform:true] as CFDictionary) { im = UIImage(cgImage:cg) } else { im = UIImage(data:data) }
         guard let im else { throw CloudError(message:"画像形式に対応していません") }
         try Task.checkCancellation(); cache.setObject(im,forKey:key,cost:Int(im.size.width * im.scale * im.size.height * im.scale * 4)); return im
+    }
+    // Reader downloads raw original bytes so prefetch does not decode or
+    // enlarge 10+ images in RAM. Each retry requests a fresh download link.
+    func readerImageData(_ id:Int64, attempt:Int) async throws -> Data {
+        try Task.checkCancellation()
+        let r = try await api("getfilelink",[.init(name:"fileid",value:String(id))],using:pageLinkSession)
+        try Task.checkCancellation()
+        guard let hosts = r.hosts, !hosts.isEmpty, let path = r.path,
+              let url = URL(string:"https://" + hosts[attempt % hosts.count] + path),
+              url.scheme == "https" else { throw CloudError(message:"画像URLを取得できません") }
+        var request = URLRequest(url:url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let (data,response) = try await pageFileSession.data(for:request)
+        try Task.checkCancellation()
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw CloudError(message:"画像取得に失敗しました")
+        }
+        guard !data.isEmpty else {
+            throw CloudError(message:"画像データを読み込めません")
+        }
+        return data
     }
     private var readingKey: String? {
         guard let c = credential, let root else { return nil }
@@ -381,6 +416,220 @@ struct ReaderTouchSurface: UIViewRepresentable {
     }
 }
 
+// Independent of SwiftUI page-view lifetimes. A page sliding out of a
+// ForEach cannot cancel a request that the next visible page still needs.
+@MainActor final class ReaderImageLoader: ObservableObject {
+    @Published private(set) var pictures:[Int64:UIImage] = [:]
+    @Published private(set) var failures:[Int64:String] = [:]
+    @Published private(set) var retries:[Int64:Int] = [:]
+    private let originals = NSCache<NSNumber,NSData>()
+    private struct Job {
+        let token:UUID
+        let task:Task<Void,Never>
+    }
+    private var jobs:[Int64:Job] = [:]
+    private var order:[Int64] = []
+    private var urgent = Set<Int64>()
+    private var render = Set<Int64>()
+    // A non-rendered page is prefetched at most once per window. If NSCache
+    // evicts it, wait until it is needed instead of endlessly refetching it.
+    private var prefetched = Set<Int64>()
+    private weak var cloud:Cloud?
+
+    init() {
+        originals.totalCostLimit = 64 * 1024 * 1024
+        originals.countLimit = 24
+    }
+
+    func update(cloud:Cloud,current:[Int64],near:[Int64],ahead:[Int64]) {
+        self.cloud = cloud
+        let newUrgent = Set(current)
+        // Failed background requests get a fresh chance on becoming visible.
+        for id in newUrgent.subtracting(urgent) {
+            failures.removeValue(forKey:id)
+        }
+        urgent = newUrgent
+        render = Set(current + near)
+        var seen = Set<Int64>()
+        order = (current + near + ahead).filter { seen.insert($0).inserted }
+        let wanted = Set(order)
+        prefetched.formIntersection(wanted)
+        pictures = pictures.filter { render.contains($0.key) }
+        failures = failures.filter { wanted.contains($0.key) }
+        retries = retries.filter { wanted.contains($0.key) }
+        for id in Array(jobs.keys) where !wanted.contains(id) { cancel(id) }
+        for id in render { _ = restore(id) }
+
+        // If the reader jumps to a missing page, interrupt distant prefetch.
+        let missing = current.filter { pictures[$0] == nil && jobs[$0] == nil && failures[$0] == nil }.count
+        let needed = max(0,missing - (3-jobs.count))
+        if needed > 0 {
+            for id in order.reversed().filter({ jobs[$0] != nil && !urgent.contains($0) }).prefix(needed) {
+                cancel(id)
+            }
+        }
+        pump()
+    }
+
+    func reloadCurrent() {
+        for id in urgent {
+            cancel(id)
+            failures.removeValue(forKey:id)
+            retries.removeValue(forKey:id)
+            pictures.removeValue(forKey:id)
+            originals.removeObject(forKey:NSNumber(value:id))
+            prefetched.remove(id)
+        }
+        pump()
+    }
+
+    func recoverVisible() {
+        // Foreground/network recovery: retry pages that previously exhausted
+        // their bounded retries, without throwing away good cached images.
+        for id in urgent { failures.removeValue(forKey:id) }
+        pump()
+    }
+
+    func stop() {
+        order = []; urgent.removeAll(); render.removeAll()
+        for id in Array(jobs.keys) { cancel(id) }
+        retries.removeAll(); failures.removeAll(); pictures.removeAll()
+        originals.removeAllObjects()
+        prefetched.removeAll()
+        cloud = nil
+    }
+
+    private func cancel(_ id:Int64) {
+        jobs.removeValue(forKey:id)?.task.cancel()
+        retries.removeValue(forKey:id)
+    }
+
+    // Returns true for cached bytes, or a decoded image for a render slot.
+    private func restore(_ id:Int64)->Bool {
+        if pictures[id] != nil { return true }
+        let key = NSNumber(value:id)
+        guard let data = originals.object(forKey:key) else { return false }
+        if render.contains(id) {
+            guard let image = UIImage(data:data as Data) else {
+                originals.removeObject(forKey:key)
+                return false
+            }
+            pictures[id] = image
+        }
+        return true
+    }
+
+    private func pump() {
+        guard let cloud else { return }
+        for id in order {
+            guard jobs.count < 3 else { break }
+            guard jobs[id] == nil, failures[id] == nil, !restore(id) else { continue }
+            if !render.contains(id) && prefetched.contains(id) { continue }
+            // Keep one slot available for the page the user is actually reading.
+            if !urgent.contains(id) && jobs.keys.filter({ !urgent.contains($0) }).count >= 2 { continue }
+            start(id,cloud:cloud)
+        }
+    }
+
+    private func start(_ id:Int64,cloud:Cloud) {
+        let token = UUID()
+        let task = Task { @MainActor [weak self, weak cloud] in
+            guard let cloud else { self?.complete(id,token:token,result:.failure(CloudError(message:"接続が終了しました"))); return }
+            var last:Error = CloudError(message:"画像を読み込めませんでした")
+            for attempt in 0..<3 {
+                if Task.isCancelled { return }
+                if attempt > 0 {
+                    self?.markRetry(id,token:token,attempt:attempt)
+                    do { try await Task.sleep(nanoseconds:UInt64(attempt)*700_000_000) }
+                    catch { return }
+                }
+                do {
+                    let data = try await cloud.readerImageData(id,attempt:attempt)
+                    try Task.checkCancellation()
+                    // UIKit validates the original image before caching it.
+                    guard UIImage(data:data) != nil else { throw CloudError(message:"画像形式に対応していません") }
+                    self?.complete(id,token:token,result:.success(data))
+                    return
+                } catch {
+                    if Task.isCancelled { return }
+                    last = error
+                }
+            }
+            self?.complete(id,token:token,result:.failure(last))
+        }
+        jobs[id] = Job(token:token,task:task)
+    }
+
+    private func markRetry(_ id:Int64,token:UUID,attempt:Int) {
+        guard jobs[id]?.token == token else { return }
+        retries[id] = attempt
+    }
+
+    private func complete(_ id:Int64,token:UUID,result:Result<Data,Error>) {
+        // Ignore stale completions after cancellation/page jumps.
+        guard jobs[id]?.token == token else { return }
+        jobs.removeValue(forKey:id)
+        retries.removeValue(forKey:id)
+        switch result {
+        case .success(let data):
+            prefetched.insert(id)
+            originals.setObject(data as NSData,forKey:NSNumber(value:id),cost:data.count)
+            // Even when NSCache immediately evicts a large entry, the current
+            // render slot receives the downloaded image directly.
+            if render.contains(id) {
+                if let image = UIImage(data:data) { pictures[id] = image }
+                else { failures[id] = "画像データを表示できませんでした" }
+            }
+        case .failure(let error):
+            failures[id] = error.localizedDescription
+        }
+        pump()
+    }
+}
+
+// Native slider, keeping its left-to-right coordinate system explicit.
+// Swap track colors rather than swapping the numerical reading direction.
+struct ReaderProgressSlider: UIViewRepresentable {
+    let page:Int
+    let count:Int
+    let rtl:Bool
+    let onPage:(Int)->Void
+    func makeCoordinator()->Coordinator { Coordinator(self) }
+    func makeUIView(context:Context)->UISlider {
+        let slider = UISlider()
+        slider.semanticContentAttribute = .forceLeftToRight
+        slider.isContinuous = true
+        slider.accessibilityLabel = "ページ位置"
+        slider.addTarget(context.coordinator,action:#selector(Coordinator.changed(_:)),for:.valueChanged)
+        return slider
+    }
+    func updateUIView(_ slider:UISlider,context:Context) {
+        context.coordinator.parent = self
+        slider.minimumValue = 0
+        slider.maximumValue = Float(max(1,count-1))
+        slider.minimumTrackTintColor = rtl ? .systemGray3 : .systemBlue
+        slider.maximumTrackTintColor = rtl ? .systemBlue : .systemGray3
+        let value = Float(rtl ? count-1-page : page)
+        if !slider.isTracking { slider.setValue(value,animated:false) }
+        slider.accessibilityValue = "\(page+1) / \(count)"
+    }
+    final class Coordinator:NSObject {
+        var parent:ReaderProgressSlider
+        init(_ parent:ReaderProgressSlider) { self.parent = parent }
+        @objc func changed(_ slider:UISlider) {
+            let value = Int(slider.value.rounded())
+            let page = parent.rtl ? parent.count-1-value : value
+            slider.setValue(Float(value),animated:false)
+            if page != parent.page { parent.onPage(page) }
+        }
+    }
+}
+struct ReaderLoadKey: Hashable {
+    let page:Int
+    let landscape:Bool
+    let ready:Bool
+}
+
 struct Reader: View {
     @EnvironmentObject var cloud: Cloud
     let volume:Entry; let pages:[Entry]; let siblings:[Entry]
@@ -406,7 +655,8 @@ struct Reader: View {
     @State private var pendingPage: Int?
     @State private var showNext = false
     @State private var imageSizes:[String:CGSize] = [:]
-    @State private var retry = 0
+    @StateObject private var loader = ReaderImageLoader()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         GeometryReader { g in
@@ -424,7 +674,12 @@ struct Reader: View {
                             let slot:CGFloat = active ? 0 : (index > current ? forwardSign : -forwardSign)
                             HStack(spacing:0) {
                                 ForEach(images) { entry in
-                                    PageImage(entry:entry,retry:retry)
+                                    PageImage(
+                                        entry:entry,
+                                        image:loader.pictures[entry.fileid!],
+                                        failure:loader.failures[entry.fileid!],
+                                        retry:loader.retries[entry.fileid!] ?? 0
+                                    )
                                         .frame(width:viewport.width/CGFloat(images.count),height:viewport.height)
                                 }
                             }
@@ -456,6 +711,14 @@ struct Reader: View {
                     .frame(width:viewport.width,height:viewport.height)
                     .accessibilityLabel("漫画ページ")
                     .accessibilityHint("左右にスワイプしてページを移動")
+                    if displayed(current,landscape:landscape).contains(where:{ loader.failures[$0.fileid!] != nil }) {
+                        VStack {
+                            Spacer()
+                            Button("画像を再読み込み") { loader.reloadCurrent() }
+                                .buttonStyle(.borderedProminent)
+                                .padding(.bottom,controls ? 120 : 38)
+                        }
+                    }
                 }
                 if viewport.width > viewport.height && !controls {
                     VStack {
@@ -476,29 +739,26 @@ struct Reader: View {
                             Menu {
                                 Toggle("右開き",isOn:$rtl)
                                 Toggle("横画面で見開き",isOn:$spread)
-                                Button("画像を再読み込み") { retry += 1 }
+                                Button("画像を再読み込み") { loader.reloadCurrent() }
                             } label:{ Image(systemName:"gearshape") }
                         }.padding().background(.ultraThinMaterial)
                         Spacer()
                         VStack {
                             Text("\(page+1) / \(pages.count)")
                             if pages.count > 1 {
-                                // Explicit numeric reversal, independent of device language.
-                                Slider(value:Binding(get:{
-                                    Double(rtl ? pages.count-1-page : page)
-                                },set:{ value in
-                                    let target = rtl ? pages.count-1-Int(value.rounded()) : Int(value.rounded())
+                                ReaderProgressSlider(page:page,count:pages.count,rtl:rtl) { target in
                                     cancelTransition()
                                     setPage(target)
-                                }),in:0...Double(pages.count-1),step:1)
-                                .environment(\.layoutDirection,.leftToRight)
-                                .accessibilityLabel("ページ位置")
-                                .accessibilityValue("\(page+1) / \(pages.count)")
+                                }.frame(height:30)
                             }
                             if hasNext { Button("次の巻へ") { showNext=true } }
                         }.padding().background(.ultraThinMaterial)
                     }
                 }
+            }
+            .task(id:ReaderLoadKey(page:current,landscape:landscape,ready:ready)) {
+                guard ready, !Task.isCancelled else { return }
+                updateImages(current:current,landscape:landscape)
             }
             .onChange(of:viewport) { _,_ in cancelTransition() }
             .onChange(of:spread) { _,_ in cancelTransition() }
@@ -512,10 +772,28 @@ struct Reader: View {
             cloud.rememberReading(volume,siblings:siblings)
             ready = true
         }
+        .onDisappear { loader.stop() }
+        .onChange(of:scenePhase) { _, phase in
+            if phase == .active { loader.recoverVisible() }
+        }
         .alert("次の巻へ進みますか？",isPresented:$showNext) {
             Button("次の巻") { next() }
             Button("キャンセル",role:.cancel) {}
         }
+    }
+
+    private func updateImages(current:Int,landscape:Bool) {
+        let end = groupEnd(current,landscape:landscape)
+        let currentIDs = pages[current..<end].compactMap(\.fileid)
+        let nextIDs = neighbor(current,direction:1,landscape:landscape).map {
+            pages[$0..<groupEnd($0,landscape:landscape)].compactMap(\.fileid)
+        } ?? []
+        let previousIDs = neighbor(current,direction:-1,landscape:landscape).map {
+            pages[$0..<groupEnd($0,landscape:landscape)].compactMap(\.fileid)
+        } ?? []
+        let future = pages[end..<min(pages.count,end+10)].compactMap(\.fileid)
+        let past = pages[max(0,current-2)..<current].reversed().compactMap(\.fileid)
+        loader.update(cloud:cloud,current:currentIDs,near:nextIDs+previousIDs,ahead:future+past)
     }
 
     // iPhones can suppress the native status bar in landscape.
@@ -707,11 +985,10 @@ struct PageSizeKey: PreferenceKey {
     static func reduce(value:inout [String:CGSize],nextValue:()->[String:CGSize]) { value.merge(nextValue(),uniquingKeysWith:{ _,new in new }) }
 }
 struct PageImage: View {
-    @EnvironmentObject var cloud: Cloud
     let entry:Entry
-    var retry = 0
-    @State private var image:UIImage?
-    @State private var failure = ""
+    let image:UIImage?
+    let failure:String?
+    let retry:Int
     var body: some View {
         GeometryReader { g in
             ZStack {
@@ -719,24 +996,20 @@ struct PageImage: View {
                 if let image {
                     Image(uiImage:image).resizable().scaledToFit()
                         .preference(key:PageSizeKey.self,value:[entry.id:image.size])
-                } else if !failure.isEmpty {
+                } else if let failure {
                     VStack(spacing:8) {
-                        Text(failure).font(.caption)
-                        Text("タップ → 設定 → 画像を再読み込み").font(.caption2).foregroundStyle(.secondary)
+                        Text("画像を読み込めませんでした").font(.subheadline)
+                        Text(failure).font(.caption).foregroundStyle(.secondary)
                     }.padding()
-                } else { ProgressView() }
+                } else {
+                    VStack(spacing:12) {
+                        ProgressView()
+                        if retry > 0 {
+                            Text("再接続中（\(retry)/2）").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
             }.frame(width:g.size.width,height:g.size.height)
-        }
-        .task(id:"\(entry.id)-\(retry)") {
-            image = nil; failure = ""
-            do {
-                guard let id = entry.fileid else { return }
-                let im = try await cloud.picture(id)
-                try Task.checkCancellation()
-                image = im
-            } catch is CancellationError {} catch {
-                if !Task.isCancelled { failure = error.localizedDescription }
-            }
         }
     }
 }
